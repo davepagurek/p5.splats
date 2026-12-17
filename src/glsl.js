@@ -1,0 +1,114 @@
+export const vert = `#version 300 es
+precision highp float;
+precision highp int;
+
+// Loosely following https://github.com/antimatter15/splat (MIT)
+
+in vec3 aPosition;
+
+uniform sampler2D uSplatData;
+uniform mat4 uModelMatrix;
+uniform mat4 uViewMatrix;
+uniform mat4 uProjectionMatrix;
+uniform vec4 uViewport;
+
+out vec2 vSplatCoord;
+out vec3 vSplatColor;
+out float vSplatOpacity;
+
+// Each splat takes four consecutive texels, so that its data can be found from
+// gl_InstanceID. Rows are as wide as the texture. The alpha channel is always 1
+// and holds no data, because p5 premultiplies uploads by alpha.
+//   0: position relative to the chunk center (xyz)
+//   1: scale (xyz)
+//   2: rotation (xyz)
+//   3: rotation w, opacity, color packed as r * 65536 + g * 256 + b (bytes)
+// A float holds integers up to 2^24 exactly, so the three color bytes fit in one.
+vec4 splatTexel(int i) {
+  int width = textureSize(uSplatData, 0).x;
+  return texelFetch(uSplatData, ivec2(i % width, i / width), 0);
+}
+
+void main() {
+  int base = gl_InstanceID * 4;
+  vec4 d0 = splatTexel(base);
+  vec4 d1 = splatTexel(base + 1);
+  vec4 d2 = splatTexel(base + 2);
+  vec4 d3 = splatTexel(base + 3);
+
+  float packedColor = d3.z;
+  vec3 color = vec3(
+    floor(packedColor / 65536.0),
+    floor(mod(packedColor, 65536.0) / 256.0),
+    mod(packedColor, 256.0)
+  ) / 255.0;
+
+  vec3 t = (uViewMatrix * uModelMatrix * vec4(d0.xyz, 1.0)).xyz;
+  vec4 clip = uProjectionMatrix * vec4(t, 1.0);
+
+  // Build the covariance matrix for the ellipsoid gaussian (see
+  // https://en.wikipedia.org/wiki/Multivariate_normal_distribution)
+  // M = R * S turns a sphere into the ellipsoid, and the covariance is M * M^T
+  vec4 q = normalize(vec4(d2.xyz, d3.x));
+  float x = q.x, y = q.y, z = q.z, w = q.w;
+  mat3 R = mat3(
+    1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y),
+    2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
+    2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)
+  );
+  mat3 M = mat3(R[0] * d1.x, R[1] * d1.y, R[2] * d1.z);
+  mat3 sigma = M * transpose(M);
+
+  // Rotate it into camera space, then squash it to a 2x2 covariance in pixels
+  // by linearizing the perspective projection (its Jacobian) at the splat center
+  mat3 W = mat3(uViewMatrix * uModelMatrix);
+  mat3 sigmaCam = W * sigma * transpose(W);
+  float fx = uProjectionMatrix[0][0] * uViewport.z * 0.5;
+  float fy = uProjectionMatrix[1][1] * uViewport.w * 0.5;
+  vec3 j0 = vec3(-fx / t.z, 0.0, fx * t.x / (t.z * t.z));
+  vec3 j1 = vec3(0.0, -fy / t.z, fy * t.y / (t.z * t.z));
+  // The 0.3 keeps splats from getting thinner than a pixel
+  float a = dot(j0, sigmaCam * j0) + 0.3;
+  float b = dot(j0, sigmaCam * j1);
+  float c = dot(j1, sigmaCam * j1) + 0.3;
+
+  // Principal axes of the 2D covariance
+  float mid = 0.5 * (a + c);
+  float rad = sqrt(max(0.1, mid * mid - (a * c - b * b)));
+  float l1 = mid + rad;
+  float l2 = max(mid - rad, 0.01);
+  vec2 axis = abs(l1 - a) > abs(l1 - c) ? vec2(b, l1 - a) : vec2(l1 - c, b);
+  axis = length(axis) < 1e-6 ? vec2(1.0, 0.0) : normalize(axis);
+  vec2 major = min(sqrt(2.0 * l1), 1024.0) * axis;
+  vec2 minor = min(sqrt(2.0 * l2), 1024.0) * vec2(axis.y, -axis.x);
+
+  // The quad is -0.5 to 0.5, and covers two standard deviations out
+  vec2 corner = aPosition.xy * 4.0;
+  vec2 offsetPixels = corner.x * major + corner.y * minor;
+  gl_Position = vec4(clip.xy + offsetPixels * 2.0 / uViewport.zw * clip.w, clip.zw);
+
+  vSplatCoord = corner;
+  vSplatColor = color;
+  vSplatOpacity = d3.y;
+}
+`
+
+export const frag = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 vSplatCoord;
+in vec3 vSplatColor;
+in float vSplatOpacity;
+
+out vec4 outColor;
+
+void main() {
+  float r2 = dot(vSplatCoord, vSplatCoord);
+  if (r2 > 4.0) discard;
+
+  float alpha = vSplatOpacity * exp(-r2);
+  // Premultiplied, which is what p5's blend modes expect
+  outColor = vec4(vSplatColor * alpha, alpha);
+}
+`

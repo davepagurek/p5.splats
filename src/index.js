@@ -5,7 +5,10 @@ import {
   createChunkDataPool,
   MemoryReadFileSystem,
 } from '@playcanvas/splat-transform'
+import { vert, frag } from './glsl.js'
 
+// Zeroth-order spherical harmonic, 1 / (2 * sqrt(pi)). From SH2RGB in
+// https://github.com/graphdeco-inria/gaussian-splatting/blob/main/utils/sh_utils.py
 const SH_C0 = 0.28209479177387814
 
 const sigmoid = (x) => 1 / (1 + Math.exp(-x))
@@ -167,15 +170,28 @@ const buildChunks = (positions, count, chunkSize) => {
   return chunks
 }
 
+const TEXTURE_WIDTH = 2048
+const TEXELS_PER_SPLAT = 4 // Keep in sync with the vertex shader in glsl.js
+
 function splat(p5, fn) {
   class Splat {
-    constructor(data, chunks) {
+    constructor(sketch, data, chunks) {
+      this.sketch = sketch
       this.data = data
       this.chunks = chunks
+      this.count = data.count
     }
 
-    get count() {
-      return this.data.count
+    // Makes sure each chunk has a texture, and lets go of the CPU copy of the
+    // splats once they are uploaded. This needs a canvas, so it is called when
+    // drawing, but it can be called earlier to do the upload up front.
+    upload() {
+      if (!this.data) return
+      for (const chunk of this.chunks) {
+        chunk.texture = createChunkTexture(this.sketch, this.data, chunk)
+        chunk.indices = null
+      }
+      this.data = null
     }
 
     get bounds() {
@@ -192,9 +208,76 @@ function splat(p5, fn) {
   }
   p5.Splat = Splat
 
-  fn.loadSplat = async function (source, { chunkSize = 50000, format } = {}) {
+  fn.baseSplatShader = function() {
+    if (!this._baseSplatShader) {
+      this._baseSplatShader = new p5.Shader(this._renderer, vert, frag)
+    }
+    return this._baseSplatShader
+  }
+
+  // Packs one chunk's splats into a float framebuffer, used as a data texture
+  const createChunkTexture = (sketch, data, chunk) => {
+    const rows = Math.ceil((chunk.count * TEXELS_PER_SPLAT) / TEXTURE_WIDTH)
+    const texture = sketch.createFramebuffer({
+      width: TEXTURE_WIDTH,
+      height: rows,
+      density: 1,
+      format: sketch.FLOAT,
+      antialias: false,
+      depth: false,
+      textureFiltering: sketch.NEAREST,
+    })
+
+    texture.loadPixels()
+    const px = texture.pixels
+    const [cx, cy, cz] = chunk.center
+    for (let n = 0; n < chunk.count; n++) {
+      const i = chunk.indices[n]
+      const o = n * TEXELS_PER_SPLAT * 4
+      px[o] = data.positions[i * 3] - cx
+      px[o + 1] = data.positions[i * 3 + 1] - cy
+      px[o + 2] = data.positions[i * 3 + 2] - cz
+      px[o + 4] = data.scales[i * 3]
+      px[o + 5] = data.scales[i * 3 + 1]
+      px[o + 6] = data.scales[i * 3 + 2]
+      px[o + 8] = data.rotations[i * 4]
+      px[o + 9] = data.rotations[i * 4 + 1]
+      px[o + 10] = data.rotations[i * 4 + 2]
+      px[o + 12] = data.rotations[i * 4 + 3]
+      px[o + 13] = data.opacities[i]
+      const r = Math.round(data.colors[i * 3] * 255)
+      const g = Math.round(data.colors[i * 3 + 1] * 255)
+      const b = Math.round(data.colors[i * 3 + 2] * 255)
+      px[o + 14] = r * 65536 + g * 256 + b
+      // Alpha needs to stay 1 because uploads use premultiplied alpha and we don't want it messing with the rgb channels
+      for (let t = 0; t < TEXELS_PER_SPLAT; t++) px[o + t * 4 + 3] = 1
+    }
+
+    texture.updatePixels()
+    // Let this get GCed to save memory; we're not gonna read it here anyway
+    texture.pixels = undefined
+    return texture
+  }
+
+  fn.loadSplat = async function(source, { chunkSize = 50000, format } = {}) {
     const data = await parseSplats(source, { format })
-    return new Splat(data, buildChunks(data.positions, data.count, chunkSize))
+    return new Splat(this, data, buildChunks(data.positions, data.count, chunkSize))
+  }
+
+  // Draws every chunk, unsorted for now
+  fn.splat = function(scene) {
+    scene.upload()
+    this.push()
+    this.shader(this.baseSplatShader())
+    this.noStroke()
+    for (const chunk of scene.chunks) {
+      this.push()
+      this.translate(...chunk.center)
+      this.baseSplatShader().setUniform('uSplatData', chunk.texture)
+      this.instances(chunk.count).plane(1, 1)
+      this.pop()
+    }
+    this.pop()
   }
 }
 
