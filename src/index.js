@@ -1,4 +1,5 @@
 import quickselect from 'quickselect'
+import 'p5.transparency'
 import {
   readFile,
   materializeToDataTable,
@@ -208,9 +209,20 @@ function splat(p5, fn) {
   }
   p5.Splat = Splat
 
+  // Marks a shader, and any shader made from it with modify(), so that splat()
+  // can tell it apart from other shaders
+  const markSplatShader = (shader) => {
+    shader.isSplatShader = true
+    const modify = shader.modify
+    shader.modify = function(...args) {
+      return markSplatShader(modify.apply(this, args))
+    }
+    return shader
+  }
+
   fn.baseSplatShader = function() {
     if (!this._baseSplatShader) {
-      this._baseSplatShader = new p5.Shader(this._renderer, vert, frag)
+      this._baseSplatShader = markSplatShader(new p5.Shader(this._renderer, vert, frag))
     }
     return this._baseSplatShader
   }
@@ -264,20 +276,23 @@ function splat(p5, fn) {
     return new Splat(this, data, buildChunks(data.positions, data.count, chunkSize))
   }
 
-  // Draws every chunk, unsorted for now
+  // Chunks are drawn with drawTransparent from p5.transparency, which orders
+  // them back to front by the position of each chunk's center
   fn.splat = function(scene) {
     scene.upload()
-    this.push()
-    this.shader(this.baseSplatShader())
-    this.noStroke()
+    const current = this._renderer.states.userFillShader
+    const shader = current?.isSplatShader ? current : this.baseSplatShader()
     for (const chunk of scene.chunks) {
       this.push()
       this.translate(...chunk.center)
-      this.baseSplatShader().setUniform('uSplatData', chunk.texture)
-      this.instances(chunk.count).plane(1, 1)
+      this.drawTransparent(() => {
+        this.shader(shader)
+        this.noStroke()
+        shader.setUniform('uSplatData', chunk.texture)
+        this.instances(chunk.count).plane(1, 1)
+      })
       this.pop()
     }
-    this.pop()
   }
 }
 
