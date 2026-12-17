@@ -9,6 +9,8 @@ IN vec3 aPosition;
 
 uniform sampler2D uSplatData;
 uniform vec3 uSplatCenter;
+uniform int uSplatTexels;
+uniform int uSHDegree;
 uniform mat4 uModelMatrix;
 uniform mat4 uViewMatrix;
 uniform mat4 uProjectionMatrix;
@@ -33,13 +35,21 @@ OUT float vSplatOpacity;
 //   2: rotation (xyz)
 //   3: rotation w, opacity, color packed as r * 65536 + g * 256 + b (bytes)
 // A float holds integers up to 2^24 exactly, so the three color bytes fit in one.
+// If the splats have spherical harmonics, each coefficient takes one more texel,
+// as the rgb of its three channels.
 vec4 splatTexel(int i) {
   int width = textureSize(uSplatData, 0).x;
   return texelFetch(uSplatData, ivec2(i % width, i / width), 0);
 }
 
+// The constants of the spherical harmonic basis functions, from
+// https://github.com/graphdeco-inria/gaussian-splatting/blob/main/utils/sh_utils.py
+const float SH_C1 = 0.4886025119029199;
+const float SH_C2[5] = float[5](1.0925484305920792, -1.0925484305920792, 0.31539156525252005, -1.0925484305920792, 0.5462742152960396);
+const float SH_C3[7] = float[7](-0.5900435899266435, 2.890611442640554, -0.4570457994644658, 0.3731763325901154, -0.4570457994644658, 1.445305721320277, -0.5900435899266435);
+
 void main() {
-  int base = gl_InstanceID * 4;
+  int base = gl_InstanceID * uSplatTexels;
   vec4 d0 = splatTexel(base);
   vec4 d1 = splatTexel(base + 1);
   vec4 d2 = splatTexel(base + 2);
@@ -51,6 +61,37 @@ void main() {
     floor(mod(packedColor, 65536.0) / 256.0),
     mod(packedColor, 256.0)
   ) / 255.0;
+
+  // View dependent color, from the direction the camera sees the splat from. The
+  // spherical harmonic coefficients are in the file's space, so the camera
+  // position needs to be in object space too. The chunk center is already in the
+  // model matrix, so this works with the positions relative to the chunk.
+  if (uSHDegree > 0) {
+    mat4 modelView = uViewMatrix * uModelMatrix;
+    vec3 cameraLocal = -(inverse(mat3(modelView)) * modelView[3].xyz);
+    vec3 dir = normalize(d0.xyz - cameraLocal);
+    float x = dir.x, y = dir.y, z = dir.z;
+    int sh = base + 4;
+    color += -SH_C1 * y * splatTexel(sh).rgb + SH_C1 * z * splatTexel(sh + 1).rgb - SH_C1 * x * splatTexel(sh + 2).rgb;
+    if (uSHDegree > 1) {
+      float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
+      color += SH_C2[0] * xy * splatTexel(sh + 3).rgb
+        + SH_C2[1] * yz * splatTexel(sh + 4).rgb
+        + SH_C2[2] * (2.0 * zz - xx - yy) * splatTexel(sh + 5).rgb
+        + SH_C2[3] * xz * splatTexel(sh + 6).rgb
+        + SH_C2[4] * (xx - yy) * splatTexel(sh + 7).rgb;
+      if (uSHDegree > 2) {
+        color += SH_C3[0] * y * (3.0 * xx - yy) * splatTexel(sh + 8).rgb
+          + SH_C3[1] * xy * z * splatTexel(sh + 9).rgb
+          + SH_C3[2] * y * (4.0 * zz - xx - yy) * splatTexel(sh + 10).rgb
+          + SH_C3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * splatTexel(sh + 11).rgb
+          + SH_C3[4] * x * (4.0 * zz - xx - yy) * splatTexel(sh + 12).rgb
+          + SH_C3[5] * z * (xx - yy) * splatTexel(sh + 13).rgb
+          + SH_C3[6] * x * (xx - 3.0 * yy) * splatTexel(sh + 14).rgb;
+      }
+    }
+    color = clamp(color, 0.0, 1.0);
+  }
 
   SplatVertex splat;
   splat.position = d0.xyz + uSplatCenter;
@@ -166,7 +207,7 @@ void main() {
   // Stochastic transparency: keep a fragment with a probability equal to its
   // alpha, and draw it fully opaque. Splats in a chunk don't need sorting that
   // way, because they depth test like opaque geometry.
-  if (splat.alpha < 0.005 || pow(random(gl_FragCoord.xy + splat.alpha * 100.0), 2.0) > splat.alpha) discard;
+  if (splat.alpha < 0.01 || pow(random(gl_FragCoord.xy + splat.alpha * 100.0), 1.5) > splat.alpha) discard;
   // if ((random(gl_FragCoord.xy)) > (alpha)) discard;
   OUT_COLOR = vec4(splat.color, 1.0);
 #endif

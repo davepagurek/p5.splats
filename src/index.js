@@ -51,8 +51,10 @@ const readSource = async (source) => {
 // Reads any format splat-transform understands, and returns plain typed arrays
 // in the units the shader wants: linear scales, normalized (x, y, z, w)
 // quaternions, 0-1 colors and 0-1 opacities. Positions stay in the file's own
-// coordinate frame.
-const parseSplats = async (source, { format } = {}) => {
+// coordinate frame. Spherical harmonics (view dependent color) are read up to
+// `shDegree`, which is the highest there is (3) unless set lower, or the degree in
+// the file if that is lower.
+const parseSplats = async (source, { format, shDegree = 3 } = {}) => {
   const read = await readSource(source)
   const inputFormat = format || read.format
   if (!inputFormat) {
@@ -75,8 +77,22 @@ const parseSplats = async (source, { format } = {}) => {
   }
 
   const count = tables.reduce((sum, t) => sum + t.numRows, 0)
+
+  // Files list the coefficients of each color channel one after the other, as
+  // f_rest_0 onwards. Up to a degree there are (degree + 1)^2 - 1 coefficients per
+  // channel, not counting the first one, which is the base color
+  let restCount = 0
+  while (tables[0]?.getColumnByName(`f_rest_${restCount}`)) restCount++
+  const restPerChannel = restCount / 3
+  const availableDegree = Math.floor(Math.sqrt(restPerChannel + 1)) - 1
+  const degree = Math.min(shDegree, availableDegree)
+  const shCoefficients = Math.pow(degree + 1, 2) - 1
+
   const out = {
     count,
+    shDegree: degree,
+    shCoefficients,
+    sh: new Float32Array(count * shCoefficients * 3),
     positions: new Float32Array(count * 3),
     scales: new Float32Array(count * 3),
     rotations: new Float32Array(count * 4),
@@ -92,6 +108,11 @@ const parseSplats = async (source, { format } = {}) => {
     const [qw, qx, qy, qz] = ['rot_0', 'rot_1', 'rot_2', 'rot_3'].map(getColumnData)
     const [c0, c1, c2] = ['f_dc_0', 'f_dc_1', 'f_dc_2'].map(getColumnData)
     const opacity = getColumnData('opacity')
+    // Ordered by coefficient and then by channel, which is how the shader reads them
+    const shColumns = []
+    for (let k = 0; k < shCoefficients; k++) {
+      for (let c = 0; c < 3; c++) shColumns.push(getColumnData(`f_rest_${c * restPerChannel + k}`))
+    }
     if (!x || !y || !z || !s0 || !qw) {
       throw new Error(`p5.splat could not find splat columns in ${name}. Is it a Gaussian splat file?`)
     }
@@ -120,6 +141,8 @@ const parseSplats = async (source, { format } = {}) => {
       out.colors[j * 3 + 2] = clamp01(0.5 + SH_C0 * (c2 ? c2[i] : 0))
 
       out.opacities[j] = opacity ? sigmoid(opacity[i]) : 1
+
+      for (let n = 0; n < shColumns.length; n++) out.sh[j * shColumns.length + n] = shColumns[n][i]
     }
     base += table.numRows
   }
@@ -172,7 +195,7 @@ const buildChunks = (positions, count, chunkSize) => {
 }
 
 const TEXTURE_WIDTH = 2048
-const TEXELS_PER_SPLAT = 4 // Keep in sync with the vertex shader in glsl.js
+const BASE_TEXELS_PER_SPLAT = 4 // Keep in sync with the vertex shader in glsl.js
 
 function splat(p5, fn) {
   class Splat {
@@ -181,6 +204,8 @@ function splat(p5, fn) {
       this.data = data
       this.chunks = chunks
       this.count = data.count
+      this.shDegree = data.shDegree
+      this.texelsPerSplat = BASE_TEXELS_PER_SPLAT + data.shCoefficients
     }
 
     // Makes sure each chunk has a texture, and lets go of the CPU copy of the
@@ -246,7 +271,8 @@ function splat(p5, fn) {
 
   // Packs one chunk's splats into a float framebuffer, used as a data texture
   const createChunkTexture = (sketch, data, chunk) => {
-    const rows = Math.ceil((chunk.count * TEXELS_PER_SPLAT) / TEXTURE_WIDTH)
+    const texelsPerSplat = BASE_TEXELS_PER_SPLAT + data.shCoefficients
+    const rows = Math.ceil((chunk.count * texelsPerSplat) / TEXTURE_WIDTH)
     const texture = sketch.createFramebuffer({
       width: TEXTURE_WIDTH,
       height: rows,
@@ -262,7 +288,7 @@ function splat(p5, fn) {
     const [cx, cy, cz] = chunk.center
     for (let n = 0; n < chunk.count; n++) {
       const i = chunk.indices[n]
-      const o = n * TEXELS_PER_SPLAT * 4
+      const o = n * texelsPerSplat * 4
       px[o] = data.positions[i * 3] - cx
       px[o + 1] = data.positions[i * 3 + 1] - cy
       px[o + 2] = data.positions[i * 3 + 2] - cz
@@ -278,8 +304,16 @@ function splat(p5, fn) {
       const g = Math.round(data.colors[i * 3 + 1] * 255)
       const b = Math.round(data.colors[i * 3 + 2] * 255)
       px[o + 14] = r * 65536 + g * 256 + b
+
+      // The spherical harmonic coefficients each take up a texel, after the base ones
+      for (let k = 0; k < data.shCoefficients; k++) {
+        for (let c = 0; c < 3; c++) {
+          px[o + (BASE_TEXELS_PER_SPLAT + k) * 4 + c] = data.sh[(i * data.shCoefficients + k) * 3 + c]
+        }
+      }
+
       // Alpha needs to stay 1 because uploads use premultiplied alpha and we don't want it messing with the rgb channels
-      for (let t = 0; t < TEXELS_PER_SPLAT; t++) px[o + t * 4 + 3] = 1
+      for (let t = 0; t < texelsPerSplat; t++) px[o + t * 4 + 3] = 1
     }
 
     texture.updatePixels()
@@ -288,8 +322,8 @@ function splat(p5, fn) {
     return texture
   }
 
-  fn.loadSplat = async function(source, { chunkSize = 50000, format } = {}) {
-    const data = await parseSplats(source, { format })
+  fn.loadSplat = async function(source, { chunkSize = 50000, format, shDegree = 3 } = {}) {
+    const data = await parseSplats(source, { format, shDegree })
     return new Splat(this, data, buildChunks(data.positions, data.count, chunkSize))
   }
 
@@ -307,6 +341,8 @@ function splat(p5, fn) {
         this.noStroke()
         shader.setUniform('uSplatData', chunk.texture)
         shader.setUniform('uSplatCenter', chunk.center)
+        shader.setUniform('uSplatTexels', scene.texelsPerSplat)
+        shader.setUniform('uSHDegree', scene.shDegree)
         this.instances(chunk.count).plane(1, 1)
       })
       this.pop()

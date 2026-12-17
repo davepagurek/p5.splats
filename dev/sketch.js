@@ -1,3 +1,7 @@
+// A large .ply (263 MB) with view dependent colors
+// const SAMPLE = 'https://huggingface.co/cakewalk/splat-data/resolve/main/gs_FF3_lumix_4k%203.ply'
+
+// A nike shoe, as a small .splat with no view dependent colors
 const SAMPLE = 'https://huggingface.co/cakewalk/splat-data/resolve/main/nike.splat'
 
 // true: stochastic transparency, with big chunks
@@ -37,7 +41,9 @@ function draw() {
   orbitControl()
   if (!scene) return
 
-  scale(s)
+  if (!STOCHASTIC) p5.instance.drawingContext.disable(p5.instance.drawingContext.DEPTH_TEST)
+  scale(s) // * 250
   shader(material)
+  if (!STOCHASTIC) p5.instance.drawingContext.enable(p5.instance.drawingContext.DEPTH_TEST)
   splat(scene)
 }
