@@ -6,7 +6,7 @@ import {
   createChunkDataPool,
   MemoryReadFileSystem,
 } from '@playcanvas/splat-transform'
-import { vert, frag } from './glsl.js'
+import { vert, frag, hooks } from './glsl.js'
 
 // Zeroth-order spherical harmonic, 1 / (2 * sqrt(pi)). From SH2RGB in
 // https://github.com/graphdeco-inria/gaussian-splatting/blob/main/utils/sh_utils.py
@@ -220,11 +220,28 @@ function splat(p5, fn) {
     return shader
   }
 
+  // The start of p5's own shader source: the version, precision and the IN and
+  // OUT macros that hooks sharing values between stages need. It ends after the
+  // getTexture helper that closes p5's macros, and everything after that is
+  // p5's own shader, which we replace.
+  const preamble = (src) => {
+    const helper = src.indexOf('vec4 getTexture(')
+    if (helper === -1) throw new Error("p5.splat could not find the macros at the start of p5's shaders. p5's shader source may have changed.")
+    return src.slice(0, src.indexOf('}', helper) + 1)
+  }
+
   fn.baseSplatShader = function() {
     if (!this._baseSplatShader) {
-      this._baseSplatShader = markSplatShader(new p5.Shader(this._renderer, vert, frag))
+      const base = this.baseColorShader()
+      this._baseSplatShader = markSplatShader(
+        new p5.Shader(this._renderer, preamble(base._vertSrc) + vert, preamble(base._fragSrc) + frag, hooks)
+      )
     }
     return this._baseSplatShader
+  }
+
+  fn.buildSplatMaterial = function(...args) {
+    return this.baseSplatShader().modify(...args)
   }
 
   // Packs one chunk's splats into a float framebuffer, used as a data texture
@@ -289,6 +306,7 @@ function splat(p5, fn) {
         this.shader(shader)
         this.noStroke()
         shader.setUniform('uSplatData', chunk.texture)
+        shader.setUniform('uSplatCenter', chunk.center)
         this.instances(chunk.count).plane(1, 1)
       })
       this.pop()

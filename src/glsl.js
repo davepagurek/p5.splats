@@ -1,20 +1,29 @@
-export const vert = `#version 300 es
-precision highp float;
-precision highp int;
+// These are added after the start of p5's own shaders: the version, precision
+// and the IN and OUT macros
+export const vert = `precision highp int;
+#define HOOK_DEFINES
 
 // Loosely following https://github.com/antimatter15/splat (MIT)
 
-in vec3 aPosition;
+IN vec3 aPosition;
 
 uniform sampler2D uSplatData;
+uniform vec3 uSplatCenter;
 uniform mat4 uModelMatrix;
 uniform mat4 uViewMatrix;
 uniform mat4 uProjectionMatrix;
 uniform vec4 uViewport;
 
-out vec2 vSplatCoord;
-out vec3 vSplatColor;
-out float vSplatOpacity;
+struct SplatVertex {
+  vec3 position;
+  vec3 scale;
+  vec3 color;
+  float opacity;
+};
+
+OUT vec2 vSplatCoord;
+OUT vec3 vSplatColor;
+OUT float vSplatOpacity;
 
 // Each splat takes four consecutive texels, so that its data can be found from
 // gl_InstanceID. Rows are as wide as the texture. The alpha channel is always 1
@@ -43,7 +52,32 @@ void main() {
     mod(packedColor, 256.0)
   ) / 255.0;
 
-  vec3 t = (uViewMatrix * uModelMatrix * vec4(d0.xyz, 1.0)).xyz;
+  SplatVertex splat;
+  splat.position = d0.xyz + uSplatCenter;
+  splat.scale = d1.xyz;
+  splat.color = color;
+  splat.opacity = d3.y;
+
+  // Object space is the file's own space. The chunk's center is part of the
+  // model matrix, so take it back out before applying that.
+#ifdef AUGMENTED_HOOK_getObjectInputs
+  splat = HOOK_getObjectInputs(splat);
+#endif
+
+  SplatVertex worldSplat = splat;
+  worldSplat.position = (uModelMatrix * vec4(splat.position - uSplatCenter, 1.0)).xyz;
+#ifdef AUGMENTED_HOOK_getWorldInputs
+  worldSplat = HOOK_getWorldInputs(worldSplat);
+#endif
+
+  SplatVertex cameraSplat = worldSplat;
+  cameraSplat.position = (uViewMatrix * vec4(worldSplat.position, 1.0)).xyz;
+#ifdef AUGMENTED_HOOK_getCameraInputs
+  cameraSplat = HOOK_getCameraInputs(cameraSplat);
+#endif
+
+  // Whichever hook changes the scale, it is in object space
+  vec3 t = cameraSplat.position;
   vec4 clip = uProjectionMatrix * vec4(t, 1.0);
 
   // Build the covariance matrix for the ellipsoid gaussian (see
@@ -56,7 +90,7 @@ void main() {
     2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
     2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)
   );
-  mat3 M = mat3(R[0] * d1.x, R[1] * d1.y, R[2] * d1.z);
+  mat3 M = mat3(R[0] * cameraSplat.scale.x, R[1] * cameraSplat.scale.y, R[2] * cameraSplat.scale.z);
   mat3 sigma = M * transpose(M);
 
   // Rotate it into camera space, then squash it to a 2x2 covariance in pixels
@@ -88,20 +122,23 @@ void main() {
   gl_Position = vec4(clip.xy + offsetPixels * 2.0 / uViewport.zw * clip.w, clip.zw);
 
   vSplatCoord = corner;
-  vSplatColor = color;
-  vSplatOpacity = d3.y;
+  vSplatColor = cameraSplat.color;
+  vSplatOpacity = cameraSplat.opacity;
 }
 `
 
-export const frag = `#version 300 es
-precision highp float;
-precision highp int;
+export const frag = `precision highp int;
+#define HOOK_DEFINES
 
-in vec2 vSplatCoord;
-in vec3 vSplatColor;
-in float vSplatOpacity;
+struct SplatColor {
+  vec3 color;
+  float alpha;
+  vec2 coord;
+};
 
-out vec4 outColor;
+IN vec2 vSplatCoord;
+IN vec3 vSplatColor;
+IN float vSplatOpacity;
 
 float random(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -113,13 +150,43 @@ void main() {
   float r2 = dot(vSplatCoord, vSplatCoord);
   if (r2 > 4.0) discard;
 
-  float alpha = vSplatOpacity * exp(-r2);
+  SplatColor splat;
+  splat.color = vSplatColor;
+  splat.alpha = vSplatOpacity * exp(-r2);
+  splat.coord = vSplatCoord;
+#ifdef AUGMENTED_HOOK_getSplatColor
+  splat = HOOK_getSplatColor(splat);
+#endif
 
+#ifdef AUGMENTED_HOOK_getFinalSplatColor
+  // Hooks work with unmultiplied alpha, like the rest of p5
+  OUT_COLOR = HOOK_getFinalSplatColor(splat);
+  OUT_COLOR.rgb *= OUT_COLOR.a;
+#else
   // Stochastic transparency: keep a fragment with a probability equal to its
   // alpha, and draw it fully opaque. Splats in a chunk don't need sorting that
   // way, because they depth test like opaque geometry.
-  if (alpha < 0.005 || pow(random(gl_FragCoord.xy + alpha * 100.0), 2.0) > alpha) discard;
+  if (splat.alpha < 0.005 || pow(random(gl_FragCoord.xy + splat.alpha * 100.0), 2.0) > splat.alpha) discard;
   // if ((random(gl_FragCoord.xy)) > (alpha)) discard;
-  outColor = vec4(vSplatColor, 1.0);
+  OUT_COLOR = vec4(splat.color, 1.0);
+#endif
 }
 `
+
+// Hook points, in the format p5.Shader takes. The vertex hooks are for the
+// position and size of each splat, and the fragment hook is for its final color
+// and alpha, and the final color. The final color is used instead of the
+// stochastic test when it is set.
+export const hooks = {
+  vertex: {
+    'SplatVertex getObjectInputs': '(SplatVertex splat) { return splat; }',
+    'SplatVertex getWorldInputs': '(SplatVertex splat) { return splat; }',
+    'SplatVertex getCameraInputs': '(SplatVertex splat) { return splat; }',
+  },
+  fragment: {
+    'SplatColor getSplatColor': '(SplatColor splat) { return splat; }',
+    // Replaces the stochastic test, so this is the output color. This default is
+    // plain alpha blending.
+    'vec4 getFinalSplatColor': '(SplatColor splat) { return vec4(splat.color, splat.alpha); }',
+  },
+}
