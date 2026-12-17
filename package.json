@@ -5,7 +5,8 @@
   "main": "p5.splat.js",
   "type": "module",
   "scripts": {
-    "build": "vite build"
+    "build": "vite build",
+    "dev": "vite --open /dev/"
   },
   "author": "Dave Pagurek",
   "license": "MIT",
@@ -14,6 +15,7 @@
   ],
   "devDependencies": {
     "@playcanvas/splat-transform": "^3.13.1",
+    "p5": "^2.4.0",
     "vite": "^8.4.4"
   }
 }
