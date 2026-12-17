@@ -1,0 +1,19 @@
+{
+  "name": "p5.splat",
+  "version": "0.0.1",
+  "description": "Gaussian splat rendering for p5.js",
+  "main": "p5.splat.js",
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "author": "Dave Pagurek",
+  "license": "MIT",
+  "files": [
+    "p5.splat.js"
+  ],
+  "devDependencies": {
+    "@playcanvas/splat-transform": "^3.13.1",
+    "vite": "^8.4.4"
+  }
+}
